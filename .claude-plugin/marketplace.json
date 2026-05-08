@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "cc-remote",
-      "source": ".",
+      "source": "./cc-remote",
       "description": "Remote-control Claude Code from Feishu/Lark via interactive cards."
     }
   ]
