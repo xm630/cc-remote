@@ -1,0 +1,8 @@
+{
+  "name": "cc-remote",
+  "version": "0.1.0",
+  "description": "Remote-control Claude Code from Feishu/Lark via interactive cards.",
+  "author": { "name": "Xuemin", "email": "justxuemin@gmail.com" },
+  "license": "MIT",
+  "keywords": ["claude-code", "feishu", "lark", "remote"]
+}

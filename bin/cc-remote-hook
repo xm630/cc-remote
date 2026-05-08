@@ -1,0 +1,304 @@
+#!/usr/bin/env node
+"use strict";
+
+/**
+ * cc-remote hook (relay mode).
+ *
+ * Posts the Claude Code hook payload to AgentBoard's /api/cc-remote/event
+ * endpoint, which long-polls for a Feishu decision and returns the hook
+ * response JSON. On any failure (no config, network error, timeout) the
+ * hook fails open: PreToolUse → "ask", others → {}, so Claude Code falls
+ * back to its native local prompts.
+ *
+ * Config:  ~/.cc-remote/config.json  { baseUrl, token }
+ * Logs:    ~/.cc-remote/hook.log
+ */
+
+const fs = require("node:fs");
+const http = require("node:http");
+const https = require("node:https");
+const os = require("node:os");
+const path = require("node:path");
+const { URL } = require("node:url");
+
+const { readConfig, readState, HOOK_LOG_PATH, ensureDir } = require("../lib/config");
+
+// Total deadlines per event. PreToolUse/Stop intentionally large — Feishu mode
+// can keep the user away for hours. Each network segment is bounded to 290s
+// (Vercel function ceiling); the hook re-polls until total deadline trips.
+const HOOK_TIMEOUT_MS = {
+  PreToolUse: 21_500_000,
+  Notification: 8_000,
+  Stop: 21_500_000,
+  SessionStart: 4_000,
+  SessionEnd: 4_000,
+};
+const SEGMENT_TIMEOUT_MS = 290_000;
+
+function logLine(msg) {
+  try {
+    ensureDir();
+    fs.appendFileSync(HOOK_LOG_PATH, `[${new Date().toISOString()}] ${msg}\n`);
+  } catch {}
+}
+
+function readStdin() {
+  try {
+    const buf = fs.readFileSync(0, "utf8");
+    return buf ? JSON.parse(buf) : {};
+  } catch {
+    return {};
+  }
+}
+
+function readBranch(cwd) {
+  if (!cwd) return undefined;
+  try {
+    const head = fs.readFileSync(path.join(cwd, ".git/HEAD"), "utf8").trim();
+    if (head.startsWith("ref: refs/heads/")) return head.slice("ref: refs/heads/".length);
+    return head.slice(0, 7);
+  } catch {
+    return undefined;
+  }
+}
+
+function extractStopSummary(payload) {
+  const tp = payload.transcript_path;
+  if (!tp) return "";
+  try {
+    const raw = fs.readFileSync(tp, "utf8");
+    const lines = raw.trim().split("\n").reverse();
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      if (msg.type === "assistant" && msg.message && Array.isArray(msg.message.content)) {
+        const text = msg.message.content
+          .filter((c) => c.type === "text")
+          .map((c) => c.text)
+          .join("\n")
+          .trim();
+        if (text) return text.length > 1200 ? text.slice(0, 1200) + "…" : text;
+      }
+    }
+  } catch {}
+  return "";
+}
+
+function buildEvent(payload, fallbackEvent) {
+  const cwd = payload.cwd || process.cwd();
+  return {
+    host: os.hostname(),
+    session_id: payload.session_id || payload.sessionId || "unknown",
+    cwd,
+    project: path.basename(cwd || ""),
+    branch: readBranch(cwd),
+    hook_event: payload.hook_event_name || fallbackEvent || "Notification",
+    tool_name: payload.tool_name,
+    tool_input: payload.tool_input,
+    notification_type: payload.notification_type,
+    message: payload.message,
+    stop_summary: extractStopSummary(payload),
+    ts: new Date().toISOString(),
+  };
+}
+
+function postJson(targetUrl, token, body, timeoutMs) {
+  return new Promise((resolve) => {
+    let url;
+    try {
+      url = new URL(targetUrl);
+    } catch (err) {
+      resolve({ ok: false, reason: `bad baseUrl: ${err.message}` });
+      return;
+    }
+    const isHttps = url.protocol === "https:";
+    const lib = isHttps ? https : http;
+    const payload = Buffer.from(JSON.stringify(body));
+    const req = lib.request(
+      {
+        host: url.hostname,
+        port: url.port || (isHttps ? 443 : 80),
+        method: "POST",
+        path: url.pathname + url.search,
+        headers: {
+          "content-type": "application/json",
+          "content-length": payload.length,
+          authorization: `Bearer ${token}`,
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        let buf = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => (buf += chunk));
+        res.on("end", () => {
+          if (res.statusCode !== 200) {
+            resolve({ ok: false, reason: `agentboard ${res.statusCode}: ${buf.slice(0, 200)}` });
+            return;
+          }
+          try {
+            resolve({ ok: true, data: buf ? JSON.parse(buf) : {} });
+          } catch (err) {
+            resolve({ ok: false, reason: `bad json: ${err.message}` });
+          }
+        });
+      },
+    );
+    req.on("error", (err) => resolve({ ok: false, reason: `net: ${err.message}` }));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ ok: false, reason: "timeout" });
+    });
+    req.write(payload);
+    req.end();
+  });
+}
+
+function defaultResponse(event) {
+  if (event === "PreToolUse") {
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "ask",
+        permissionDecisionReason: "cc-remote unavailable; falling back to local prompt.",
+      },
+    };
+  }
+  return {};
+}
+
+function wrapResponse(event, body) {
+  if (event === "PreToolUse") {
+    const out = body && typeof body === "object" ? body : {};
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: out.permissionDecision || "ask",
+        permissionDecisionReason: out.permissionDecisionReason || "",
+      },
+    };
+  }
+  return body && typeof body === "object" ? body : {};
+}
+
+function isPaused() {
+  const state = readState() || {};
+  return !!state.pause_global;
+}
+
+function loadConfigOrFail() {
+  let cfg;
+  try {
+    cfg = readConfig();
+  } catch (err) {
+    logLine(`config: ${err.message}`);
+    return null;
+  }
+  if (!cfg || !cfg.baseUrl || !cfg.token) {
+    logLine("config missing baseUrl/token; run /cc-remote:link");
+    return null;
+  }
+  return cfg;
+}
+
+function fireAndForgetCancel(cfg, sessionId) {
+  try {
+    let url;
+    try { url = new URL(cfg.baseUrl + "/api/cc-remote/cancel"); } catch { return; }
+    const isHttps = url.protocol === "https:";
+    const lib = isHttps ? https : http;
+    const body = Buffer.from(JSON.stringify({ host: os.hostname(), session_id: sessionId }));
+    const req = lib.request({
+      host: url.hostname,
+      port: url.port || (isHttps ? 443 : 80),
+      method: "POST",
+      path: url.pathname,
+      timeout: 1500,
+      headers: {
+        "content-type": "application/json",
+        "content-length": body.length,
+        authorization: `Bearer ${cfg.token}`,
+      },
+    });
+    req.on("error", () => {});
+    req.write(body);
+    req.end();
+  } catch {}
+}
+
+async function pollUntilResolved(cfg, event, totalTimeoutMs, isCancelled) {
+  const base = cfg.baseUrl.replace(/\/+$/, "");
+  const eventUrl = base + "/api/cc-remote/event";
+  const pollUrl = base + "/api/cc-remote/event-poll";
+  const deadline = Date.now() + totalTimeoutMs;
+
+  const segMs = () => Math.max(1_000, Math.min(SEGMENT_TIMEOUT_MS, deadline - Date.now()));
+
+  // Segment 1 — POST /event. Server creates the pending entry + sends card.
+  let res = await postJson(eventUrl, cfg.token, event, segMs() + 5_000);
+  if (isCancelled()) return { ok: false, reason: "cancelled" };
+  if (!res.ok) return res;
+
+  let data = res.data || {};
+  let decisionId = data.decisionId;
+  // Segment N>=2 — keep polling until resolved or deadline.
+  while (data && data.status === "still_waiting" && decisionId) {
+    if (Date.now() >= deadline) return { ok: false, reason: "deadline" };
+    if (isCancelled()) return { ok: false, reason: "cancelled" };
+    res = await postJson(pollUrl, cfg.token, { decisionId }, segMs() + 5_000);
+    if (isCancelled()) return { ok: false, reason: "cancelled" };
+    if (!res.ok) return res;
+    data = res.data || {};
+    if (data.status === "gone") return { ok: false, reason: "entry gone" };
+  }
+  return { ok: true, data };
+}
+
+(async function main() {
+  const eventName = process.argv[2] || "Notification";
+  const timeoutMs = HOOK_TIMEOUT_MS[eventName] || 10_000;
+  const payload = readStdin();
+  const event = buildEvent(payload, eventName);
+
+  if (isPaused()) {
+    process.stdout.write(JSON.stringify(defaultResponse(eventName)));
+    process.exit(0);
+    return;
+  }
+
+  const cfg = loadConfigOrFail();
+  if (!cfg) {
+    process.stdout.write(JSON.stringify(defaultResponse(eventName)));
+    process.exit(0);
+    return;
+  }
+
+  let cancelled = false;
+  const cancel = () => {
+    cancelled = true;
+    fireAndForgetCancel(cfg, event.session_id);
+  };
+  process.on("SIGINT", cancel);
+  process.on("SIGTERM", cancel);
+
+  const result = await pollUntilResolved(cfg, event, timeoutMs, () => cancelled);
+
+  if (cancelled) {
+    process.stdout.write(JSON.stringify(defaultResponse(eventName)));
+    process.exit(0);
+    return;
+  }
+  if (!result.ok) {
+    logLine(`event ${eventName} failed: ${result.reason}`);
+    process.stdout.write(JSON.stringify(defaultResponse(eventName)));
+    process.exit(0);
+    return;
+  }
+
+  process.stdout.write(JSON.stringify(wrapResponse(eventName, result.data)));
+  process.exit(0);
+})().catch((err) => {
+  logLine(`fatal: ${err && err.stack ? err.stack : err}`);
+  process.stdout.write(JSON.stringify(defaultResponse(process.argv[2] || "Notification")));
+  process.exit(0);
+});

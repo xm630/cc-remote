@@ -1,0 +1,14 @@
+{
+  "name": "cc-remote",
+  "owner": {
+    "name": "Xuemin",
+    "email": "justxuemin@gmail.com"
+  },
+  "plugins": [
+    {
+      "name": "cc-remote",
+      "source": ".",
+      "description": "Remote-control Claude Code from Feishu/Lark via interactive cards."
+    }
+  ]
+}

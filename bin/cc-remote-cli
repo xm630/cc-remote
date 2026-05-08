@@ -1,0 +1,257 @@
+#!/usr/bin/env node
+"use strict";
+
+/**
+ * cc-remote CLI (relay mode): link / status / unlink / on / off.
+ *
+ * link    — paste AgentBoard token + base URL, write ~/.cc-remote/config.json,
+ *           probe /api/cc-remote/status. Writes pause_global=true so the user
+ *           starts in the safe "Feishu mode OFF" state.
+ * status  — pull /api/cc-remote/status with the stored token.
+ * unlink  — delete local config + ask AgentBoard to revoke (best-effort).
+ * off     — disable Feishu relay locally (alias: pause). Hook returns defaults
+ *           instantly; AgentBoard never gets contacted.
+ * on      — enable Feishu mode (alias: resume). Hook starts long-blocking to
+ *           Feishu cards.
+ */
+
+const http = require("node:http");
+const https = require("node:https");
+const readline = require("node:readline");
+const { URL } = require("node:url");
+
+const cfgMod = require("../lib/config");
+
+function httpJson(method, urlStr, token, body, timeoutMs = 5000) {
+  return new Promise((resolve) => {
+    let url;
+    try {
+      url = new URL(urlStr);
+    } catch (err) {
+      resolve({ ok: false, status: 0, error: `bad url: ${err.message}` });
+      return;
+    }
+    const isHttps = url.protocol === "https:";
+    const lib = isHttps ? https : http;
+    const data = body ? Buffer.from(JSON.stringify(body)) : null;
+    const headers = data
+      ? { "content-type": "application/json", "content-length": data.length }
+      : {};
+    if (token) headers.authorization = `Bearer ${token}`;
+    const req = lib.request(
+      {
+        host: url.hostname,
+        port: url.port || (isHttps ? 443 : 80),
+        method,
+        path: url.pathname + url.search,
+        timeout: timeoutMs,
+        headers,
+      },
+      (res) => {
+        let buf = "";
+        res.setEncoding("utf8");
+        res.on("data", (c) => (buf += c));
+        res.on("end", () => {
+          try {
+            resolve({ ok: res.statusCode === 200, status: res.statusCode, body: buf ? JSON.parse(buf) : {} });
+          } catch {
+            resolve({ ok: false, status: res.statusCode, error: `bad json: ${buf.slice(0, 200)}` });
+          }
+        });
+      },
+    );
+    req.on("error", (err) => resolve({ ok: false, status: 0, error: err.message }));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ ok: false, status: 0, error: "timeout" });
+    });
+    if (data) req.write(data);
+    req.end();
+  });
+}
+
+function prompt(question, { silent = false } = {}) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+    if (silent) {
+      const stdin = process.stdin;
+      const _write = process.stdout.write.bind(process.stdout);
+      process.stdout.write(question);
+      let buf = "";
+      stdin.setRawMode(true);
+      stdin.resume();
+      stdin.setEncoding("utf8");
+      const onData = (ch) => {
+        if (ch === "\n" || ch === "\r" || ch === "\u0004") {
+          stdin.setRawMode(false);
+          stdin.pause();
+          stdin.removeListener("data", onData);
+          process.stdout.write("\n");
+          rl.close();
+          resolve(buf);
+        } else if (ch === "\u0003") {
+          process.exit(1);
+        } else if (ch === "\b" || ch === "\u007f") {
+          buf = buf.slice(0, -1);
+        } else {
+          buf += ch;
+          _write("•");
+        }
+      };
+      stdin.on("data", onData);
+    } else {
+      rl.question(question, (ans) => {
+        rl.close();
+        resolve(ans);
+      });
+    }
+  });
+}
+
+function normalizeBase(s) {
+  let u = s.trim();
+  if (!u) return "";
+  if (!/^https?:\/\//i.test(u)) u = "https://" + u;
+  return u.replace(/\/+$/, "");
+}
+
+async function cmdLink(argv) {
+  const force = argv.includes("--force");
+  const tokenFlag = argv.find((a) => a.startsWith("--token="));
+  const baseFlag = argv.find((a) => a.startsWith("--base="));
+
+  cfgMod.ensureDir();
+  const existing = cfgMod.readConfig();
+  if (existing && existing.token && !force) {
+    console.log("已检测到已有配置 (~/.cc-remote/config.json)。");
+    console.log(`base    : ${existing.baseUrl}`);
+    console.log(`token   : ${existing.token.slice(0, 8)}…`);
+    console.log("重新绑定请加 --force。");
+    return;
+  }
+
+  console.log("\n=== cc-remote 飞书远程绑定 (relay 模式) ===\n");
+  console.log("步骤 1：打开 AgentBoard → cc-remote 页面，点 “Generate token”。");
+  console.log("步骤 2：把 token + base URL 粘进来。\n");
+
+  const baseUrl =
+    (baseFlag ? normalizeBase(baseFlag.slice("--base=".length)) : null) ||
+    normalizeBase(await prompt("AgentBoard base URL (例 https://agentboard.example.com): "));
+  if (!baseUrl) {
+    console.error("base URL 不能为空。");
+    process.exit(1);
+  }
+  const token =
+    (tokenFlag ? tokenFlag.slice("--token=".length).trim() : null) ||
+    (await prompt("Token (ccr_…，输入时不回显): ", { silent: true })).trim();
+  if (!token || !token.startsWith("ccr_")) {
+    console.error("Token 格式不对，期望以 ccr_ 开头。");
+    process.exit(1);
+  }
+
+  const probe = await httpJson("GET", `${baseUrl}/api/cc-remote/status`, token, null, 5000);
+  if (!probe.ok) {
+    console.error(`连不上 AgentBoard: ${probe.error || "HTTP " + probe.status}`);
+    process.exit(1);
+  }
+
+  cfgMod.writeConfig({ baseUrl, token, boundEmail: probe.body.email || null });
+
+  // Default to Feishu mode OFF — user explicitly turns it on with `/cc-remote:on`
+  // when they actually want hooks to block on Feishu (e.g. off-work).
+  const state = cfgMod.readState() || {};
+  state.pause_global = true;
+  cfgMod.writeState(state);
+
+  console.log(`\n✓ 已写入 ${cfgMod.CONFIG_PATH} (mode 0600)`);
+  console.log(`  lark    : ${probe.body.lark ? "connected" : "DISCONNECTED (服务端 Lark 未连)"}`);
+  console.log(`  bound   : ${probe.body.bound ? "yes (chat=" + probe.body.chatId + ")" : "尚未绑定 chat"}`);
+  console.log(`  飞书模式: OFF（默认）— 终端正常用，飞书旁路。下班想阻塞到飞书时跑 /cc-remote:on`);
+  if (!probe.body.bound) {
+    console.log(`\n步骤 3：在飞书机器人私聊里发： /bind ${token.slice(0, 12)}…`);
+    console.log("        （上面只是预览，要把整段 token 都贴进 /bind 后面）");
+  } else {
+    console.log("\n准备好后跑 /cc-remote:on 开启飞书阻塞，跑 /cc-remote:off 切回普通模式。");
+  }
+}
+
+async function cmdStatus() {
+  const cfg = cfgMod.readConfig();
+  const state = cfgMod.readState() || {};
+  if (!cfg || !cfg.baseUrl || !cfg.token) {
+    console.log("config : 未配置 (run /cc-remote:link)");
+    return;
+  }
+  console.log(`base    : ${cfg.baseUrl}`);
+  console.log(`token   : ${cfg.token.slice(0, 8)}…`);
+  console.log(`飞书模式: ${state.pause_global ? "OFF（飞书旁路，终端正常）" : "ON（hook 阻塞到飞书）"}`);
+  const r = await httpJson("GET", `${cfg.baseUrl}/api/cc-remote/status`, cfg.token, null, 5000);
+  if (!r.ok) {
+    console.log(`server  : UNREACHABLE (${r.error || "HTTP " + r.status})`);
+    return;
+  }
+  console.log(`lark    : ${r.body.lark ? "connected" : "DISCONNECTED"}`);
+  console.log(`bound   : ${r.body.bound ? `yes (chat=${r.body.chatId})` : "no — 在飞书发 /bind " + cfg.token}`);
+  console.log(`pending : ${r.body.pending}`);
+}
+
+async function cmdUnlink() {
+  cfgMod.deleteConfig();
+  console.log("已删除 ~/.cc-remote/config.json。");
+  console.log("如要在 AgentBoard 侧也撤销 token，请到 cc-remote 页面点 “Revoke”。");
+}
+
+async function cmdOff() {
+  const state = cfgMod.readState() || {};
+  state.pause_global = true;
+  cfgMod.writeState(state);
+  console.log("[本地] 飞书模式 OFF — hook 直接回退本地默认，所有飞书审批关闭。");
+  const cfg = cfgMod.readConfig();
+  if (cfg && cfg.baseUrl && cfg.token) {
+    const r = await httpJson("POST", `${cfg.baseUrl}/api/cc-remote/pause`, cfg.token, {}, 3000);
+    if (r.ok) console.log("[服务端] 已写入 paused 标记（第二道保险）。");
+    else console.log(`[服务端] paused 调用失败 (${r.error || r.status})，但本地已生效。`);
+  }
+}
+
+async function cmdOn() {
+  const state = cfgMod.readState() || {};
+  delete state.pause_global;
+  cfgMod.writeState(state);
+  console.log("[本地] 飞书模式 ON — 工具审批 / Stop 都会阻塞到飞书处理。");
+  const cfg = cfgMod.readConfig();
+  if (cfg && cfg.baseUrl && cfg.token) {
+    const r = await httpJson("POST", `${cfg.baseUrl}/api/cc-remote/resume`, cfg.token, {}, 3000);
+    if (r.ok) console.log("[服务端] 已清除 paused 标记。");
+  }
+}
+
+(async function main() {
+  const sub = process.argv[2];
+  const argv = process.argv.slice(3);
+  switch (sub) {
+    case "link":
+      await cmdLink(argv);
+      break;
+    case "status":
+      await cmdStatus();
+      break;
+    case "unlink":
+      await cmdUnlink();
+      break;
+    case "off":
+    case "pause":
+      await cmdOff();
+      break;
+    case "on":
+    case "resume":
+      await cmdOn();
+      break;
+    default:
+      console.log("usage: cc-remote-cli <link|status|unlink|on|off>");
+      process.exit(1);
+  }
+})().catch((err) => {
+  console.error("error:", err.stack || err.message || err);
+  process.exit(1);
+});
